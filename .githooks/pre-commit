@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Reject commits that would bring anything from the original rankfm
+# implementation (../rankfm, reference-only) into this repository.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+rankfm_root="${RANKFM_ROOT:-$repo_root/../rankfm}"
+empty_blob="e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+# Files allowed to be byte-identical to the original (shared standard text).
+allowlist=("LICENSE")
+
+fail=0
+reject() { echo "pre-commit: REJECTED $1 -- $2" >&2; fail=1; }
+
+# Blob hashes of every file in the original (index + raw working-tree content).
+declare -A orig_hashes=()
+if [[ -d "$rankfm_root" ]]; then
+  rankfm_real="$(realpath "$rankfm_root")"
+  if git -C "$rankfm_root" rev-parse --git-dir >/dev/null 2>&1; then
+    while read -r _mode hash _stage _path; do
+      orig_hashes["$hash"]=1
+    done < <(git -C "$rankfm_root" ls-files -s)
+  fi
+  while read -r hash; do
+    orig_hashes["$hash"]=1
+  done < <(find "$rankfm_root" -path "$rankfm_root/.git" -prune -o -type f -print \
+             | git hash-object --no-filters --stdin-paths)
+else
+  rankfm_real=""
+  echo "pre-commit: warning: $rankfm_root not found; skipping content check" >&2
+fi
+
+while IFS= read -r -d '' path; do
+  base="${path##*/}"
+
+  case "$path" in
+    rankfm/*)           reject "$path" "lives under a top-level rankfm/ directory" ;;
+    *.pyx|*.pxd)        reject "$path" "Cython source (the original's extension)" ;;
+  esac
+  [[ "$base" == _rankfm.* ]] && reject "$path" "named like the original's _rankfm extension"
+
+  read -r mode hash _rest < <(git ls-files -s -- "$path")
+
+  if [[ "$mode" == "160000" ]]; then
+    reject "$path" "submodule/gitlink (never vendor the original)"
+    continue
+  fi
+
+  if [[ "$mode" == "120000" ]]; then
+    target="$(git cat-file blob "$hash")"
+    [[ "$target" != /* ]] && target="$repo_root/$(dirname "$path")/$target"
+    resolved="$(realpath -m "$target")"
+    if [[ -n "$rankfm_real" && ( "$resolved" == "$rankfm_real" || "$resolved" == "$rankfm_real"/* ) ]]; then
+      reject "$path" "symlink into the original rankfm ($resolved)"
+    fi
+    continue
+  fi
+
+  [[ "$hash" == "$empty_blob" ]] && continue
+  allowed=0
+  for a in "${allowlist[@]}"; do [[ "$path" == "$a" ]] && allowed=1; done
+  if (( !allowed )) && [[ -n "${orig_hashes[$hash]:-}" ]]; then
+    reject "$path" "content is byte-identical to a file in the original rankfm"
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMRT -z)
+
+if (( fail )); then
+  echo "pre-commit: nothing from ../rankfm may be committed here (see CLAUDE.md)." >&2
+  exit 1
+fi
