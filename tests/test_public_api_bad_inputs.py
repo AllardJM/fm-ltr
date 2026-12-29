@@ -6,6 +6,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from helpers import pair_scores
 
 from rankfm_torch.rankfm import RankFM
 
@@ -94,7 +95,7 @@ def test_fit_partial_drops_unknown_new_ids() -> None:
     assert len(model.item_id) == known_item_count
 
     # predicting on the never-seen (99, 99) pair should be NaN, not an error
-    scores = model.predict(pd.DataFrame([(99, 99)], columns=["user_id", "item_id"]))
+    scores = pair_scores(model, pd.DataFrame([(99, 99)], columns=["user_id", "item_id"]))
     assert np.isnan(scores[0])
 
 

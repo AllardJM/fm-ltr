@@ -53,8 +53,8 @@ class ObservedItems:
     def user_items(self) -> dict[int, np.ndarray]:
         """Reconstruct a ``dict[user_idx] -> sorted np.array[item_idx]`` view.
 
-        Only needed for ``filter_previous=True`` in ``recommend()`` — built on
-        demand rather than maintained continuously.
+        A debugging/inspection view, built on demand rather than maintained
+        continuously. Inference never reads it.
         """
         if len(self.keys) == 0:
             return {}

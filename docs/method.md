@@ -198,6 +198,29 @@ model is doing a poor job for this user and the update should count for more
 the cost of more per-step computation (`max_samples` candidate scores instead
 of 1).
 
+### Sample weights
+
+Each training row may carry a weight $s_{ui}$ (`sample_weight`, default 1).
+It multiplies that row's data loss, under either loss variant:
+
+$$
+\mathcal{L}_{ui} = s_{ui} \cdot \text{multiplier} \cdot
+\Big(-\log \sigma\big(\hat{y}(u,i) - \hat{y}(u,j)\big)\Big)
+$$
+
+where the multiplier is WARP's rank-based factor above. BPR goes through the
+same code with one candidate, so its multiplier is the constant
+$\log(I-1)/\log I$, which is 1 for practical purposes. Because the gradient
+scales with
+$s_{ui}$, a weight acts as a per-row step-size multiplier: a row with weight
+10 moves the parameters ten times as far as a row with weight 1, in a single
+update against a single sampled negative. That differs from repeating the row
+ten times, which gives ten ordinary updates against ten different negatives.
+The regularization penalty below is not multiplied by the weight. Weights are
+used as given, with no normalization or validation; see
+[examples.md §15](examples.md#15-weighting-interactions-with-sample_weight)
+for how to choose them.
+
 ### Regularization
 
 L2 penalties keep weights from growing unbounded: `alpha` penalizes the core
@@ -206,9 +229,58 @@ feature-related weights ($w^I$, $\mathbf{v}^U$, $\mathbf{v}^I$). Only rows
 actually touched by a given training step are penalized — a user/item/feature
 that never appears in a batch never gets decayed by that batch.
 
+### Optimizer
+
+The gradient of the batch loss is applied by one of three optimizers, chosen
+with the `optimizer` setting. The loss, negative sampling and regularization
+are the same for all three; only how a gradient becomes a parameter update
+differs.
+
+| `optimizer` | Update | Default `learning_rate` |
+|---|---|---|
+| `"adagrad"` (default) | Each parameter's step is divided by the root of its own accumulated squared gradients. | `0.05` |
+| `"sgd"` | Plain gradient descent, no momentum: $\theta \leftarrow \theta - \eta \, g$. This is the original `rankfm`'s update rule. | `0.1` |
+| `"adam"` | Like Adagrad but with a decaying gradient history, plus momentum. | `0.001` |
+
+Leaving `learning_rate` unset uses the default in the table. The scales are
+not interchangeable: 0.1 is a normal SGD rate and a very aggressive Adam rate.
+
+**Why Adagrad is the default.** The batch loss is a mean over the batch (see
+[below](#how-this-implementation-trains-and-whats-different-from-the-original)),
+so every row's gradient is divided by `batch_size`. For a parameter that many
+rows share (a feature weight, a popular item) those shares add back up to a
+well-averaged, full-sized gradient. But a user's embedding usually appears in
+at most one row of a batch, so under plain SGD its update is that one row's
+gradient times `learning_rate / batch_size`: about 0.0001 at a learning rate
+of 0.1 and a batch of 1,024. Such parameters learn very slowly, and more
+slowly the larger the batch. Adagrad divides each parameter's gradient by the
+size of the gradients that parameter has seen, which cancels the
+`1 / batch_size` factor: a rarely-updated embedding takes steps on the order
+of `learning_rate` itself, while frequently-updated parameters settle down as
+their history accumulates. A parameter with a zero gradient (not touched by
+the batch) does not move.
+
+**What to know about each.**
+
+* `"sgd"` is the one to use to reproduce the original algorithm. To get
+  comparable learning on user/item embeddings it needs a small `batch_size`
+  (the original is effectively `batch_size=1`), which is slow in PyTorch.
+* `"adam"` carries momentum, so a parameter keeps moving for a few steps after
+  the last batch that touched it, without that batch's regularization being
+  re-applied.
+* For all three, the L2 penalty enters through the loss, not through the
+  optimizer's own weight decay, so only parameters a batch touched are
+  penalized. Under Adagrad and Adam the penalty's gradient is rescaled along
+  with the data gradient, so a given `alpha`/`beta` does not have the same
+  effect as under SGD; retune them if you switch optimizers.
+* The optimizer is created at the first `fit()` and kept. Every later
+  `fit_partial` continues with the same accumulated history, and `save`/`load`
+  store and restore it, so a resumed run picks up where it stopped. Calling
+  `fit()` again starts over with fresh weights and a fresh optimizer.
+
 ### Learning rate schedule
 
-Plain SGD (no momentum), with the rate either held `constant` or decayed by
+For any optimizer, the base rate is either held `constant` or decayed by
 `invscaling`:
 
 $$
@@ -232,7 +304,9 @@ into the score.
 The original `rankfm` trains with genuinely single-sample SGD: one
 `(user, item)` triple at a time, in a Python/Cython loop, using its own
 Mersenne Twister random stream for negative sampling. This package instead
-**batches** the same algorithm in PyTorch:
+**batches** the same algorithm in PyTorch (and, by default, applies the
+updates with Adagrad instead of plain SGD; pass `optimizer="sgd"` for the
+original's update rule):
 
 * Negative sampling draws a whole batch of candidates at once and uses
   vectorized rejection sampling (`torch.searchsorted` against a sorted array of
@@ -261,9 +335,14 @@ Mersenne Twister random stream for negative sampling. This package instead
   once feature-factor terms are involved (verified empirically — sum
   reduction blew up by batch size 32 on a small synthetic dataset with
   ordinary-looking user features, even after increasing `beta`). Mean
-  reduction keeps a given `learning_rate` behaving consistently regardless of
-  `batch_size`, so `batch_size` stays a pure performance/memory knob rather
-  than something you need to re-tune `learning_rate` alongside.
+  reduction keeps the step on *shared* parameters consistent regardless of
+  `batch_size`. It does not do the same for parameters that only one row of a
+  batch uses, which is most user and item embeddings: under `optimizer="sgd"`
+  their updates shrink in proportion to `batch_size`, so there `batch_size`
+  is a training setting as well as a performance one. The default Adagrad
+  optimizer removes that dependence (see [Optimizer](#optimizer)), which is
+  what makes `batch_size` close to a pure performance/memory knob in
+  practice.
 
 Because of the difference in *batching* and *random number stream*, this
 implementation's training is not bit-for-bit identical to the original's for a
@@ -283,12 +362,28 @@ What *is* validated for exactness against the original (see `tests/`):
 
 ## Inference
 
-* **`predict(pairs)`** scores specific `(user, item)` pairs — the same
-  equation above, evaluated directly.
+* **`score(data)`** takes each user with a list of items and returns that
+  list ranked — the same equation above, evaluated for exactly those pairs.
 * **`recommend(users, n_items)`** scores *every* item for each requested user
-  in one batched matrix multiply (`RankFMModule.all_item_scores`) and returns
-  the top N by score, optionally excluding items the user has already
-  interacted with (`filter_previous=True`).
+  in one batched matrix multiply and returns the top N by score. Each user can
+  come with a list of items to leave out of the top N.
+
+Both read the same input (a user id and a list of item ids per row) and
+neither reads the training history, so the result does not depend on whether
+the model was fit in memory, fit from files, or reloaded from a checkpoint.
+For inference the equation is regrouped into a user side and an item side
+(`RankFMModule.user_terms` / `item_terms` in
+[`model.py`](../src/rankfm_torch/model.py)):
+
+$$
+\hat{y}(u, i) = \underbrace{w_i + \sum_q x^{I}_{i,q}\, w^{I}_q}_{\text{item bias}} + \Big\langle \mathbf{v}_u + \sum_p x^{U}_{u,p}\mathbf{v}^{U}_p,\; \mathbf{v}_i \Big\rangle + \Big\langle \mathbf{v}_u,\; \sum_q x^{I}_{i,q}\mathbf{v}^{I}_q \Big\rangle
+$$
+
+This is the same five terms, and it is what lets the caller supply feature
+values at call time (`user_features` / `item_features`): a row for a known id
+replaces the stored $\mathbf{x}$ for that call, and a row for an unknown id is
+scored with the missing learned weights set to zero, as derived below.
+
 * **`similar_items` / `similar_users`** rank other items/users by dot-product
   similarity in the (feature-augmented) latent factor space — items/users
   that tend to co-occur with similar users/items end up close together in
@@ -297,7 +392,7 @@ What *is* validated for exactness against the original (see `tests/`):
 ### Scoring a brand-new user
 
 Ordinarily, a user id that was never present at the model's first `fit()` call
-can't be scored at all: `predict`/`recommend` map ids through a fixed
+can't be scored at all: `score`/`recommend` map ids through a fixed
 `IdIndex`, and there's simply no learned $\mathbf{v}_u$ for an id that isn't
 in it (see the [`fit_partial` quirk](#training) — even incremental training
 can't add one after the fact). This is true of the original `rankfm` too.
@@ -324,33 +419,54 @@ $\hat{y} = w_i + \sum_q x^I_{i,q} w^I_q$ — a pure item-popularity ranking,
 identical for every such user, which is the least-informative but still
 well-defined fallback.
 
-This is implemented as `RankFMModule.score_cold_users`/`all_item_scores_cold`
-in [`model.py`](../src/rankfm_torch/model.py), and exposed via the
-`new_user_features` parameter on `predict()`/`recommend()` (`rankfm.py`) — see
-[`examples.md`](examples.md#11-scoring-a-brand-new-user-cold-start-with-side-features)
+This is implemented in `RankFMModule.user_terms` (a user flagged as unknown
+gets a zero latent vector) in [`model.py`](../src/rankfm_torch/model.py), and
+exposed via the `user_features` parameter on `score()`/`recommend()`
+(`rankfm.py`) — see
+[`examples.md`](examples.md#11-features-at-inference-new-users-new-items-changed-values)
 for a runnable example. `tests/test_cold_start_users.py` checks the $\mathbf{v}_u=\mathbf{0}$
 substitution claim exactly, against `score_batch` itself. A few things worth
 being explicit about:
 
 * This is genuinely new capability, not something the original `rankfm` has
   in any form — it has no per-call feature parameter at all.
-* A user id that's already known always uses its real learned $\mathbf{v}_u$,
-  even if it also happens to appear in `new_user_features` — the cold-start
-  path only ever applies to ids absent from the trained index.
+* A user id that's already known always uses its real learned $\mathbf{v}_u$.
+  If it also has a row in `user_features`, that row replaces its stored
+  feature values for the call; the zero-vector substitution only ever applies
+  to ids absent from the trained index.
 * It requires the model to have been fit *with* user features in the first
   place (`v^U` needs to be a meaningful, non-zero-initialized matrix for
   this to add anything beyond the item-popularity fallback), and the ad-hoc
   feature vector's column count must exactly match the number of user-feature
   columns used at fit time — a mismatch raises `ValueError` rather than
   silently misaligning columns.
-* The equivalent for a brand-new *item* with item features isn't implemented,
-  but the model equation supports it symmetrically. Unlike the user side, an
-  item also has a learned bias $w_i$, so a cold item needs *both*
-  $w_i = 0$ and $\mathbf{v}_i = \mathbf{0}$ substituted (not just
-  $\mathbf{v}_i$) — every term involving $\mathbf{v}_i$ or $w_i$ vanishes,
-  leaving exactly the mirror image of the cold-user case: $\hat{y}(u, i_{\text{new}}) = \sum_q x^{I}_{i_{\text{new}},q}\, w^{I}_q + \sum_q x^{I}_{i_{\text{new}},q}\langle \mathbf{v}^{I}_q, \mathbf{v}_u\rangle$
-  — the item-feature linear term plus the item-feature$\times$user
-  interaction. This would need its own `score_cold_items`-style method
-  mirroring `score_cold_users`.
+
+### Scoring a brand-new item
+
+The item side is the mirror image, passed as `item_features`. Unlike a user,
+an item also has a learned bias $w_i$, so a new item needs *both* $w_i = 0$
+and $\mathbf{v}_i = \mathbf{0}$ substituted. Every term involving either one
+vanishes:
+
+$$
+\hat{y}(u, i_{\text{new}}) = \sum_q x^{I}_{i_{\text{new}},q}\, w^{I}_q + \sum_q x^{I}_{i_{\text{new}},q}\langle \mathbf{v}^{I}_q, \mathbf{v}_u\rangle
+$$
+
+That is the item-feature linear term plus the item-feature$\times$user
+interaction. `RankFMModule.item_terms` appends new items after the trained
+ones with a zero bias and zero latent vector, so `score` can rank a new item
+in a user's list and `recommend` can return it in the top N. A few things
+worth being explicit about:
+
+* The model must have been fit with item features, and the column count must
+  match; otherwise `ValueError`.
+* A new item's score carries no popularity signal, because that lives in the
+  $w_i$ it doesn't have. Its position relative to trained items depends on how
+  much of their score comes from $w_i$ and $\mathbf{v}_i$, so treat it as a
+  feature-match score, not a forecast of how the item will rank once trained.
+* A new user scored against a new item has only $\sum_q x^{I}_{i_{\text{new}},q}\, w^{I}_q$
+  left: the same value for every such user.
+* `tests/test_inference_features.py` checks each of these formulas against
+  `score` directly.
 
 See [`examples.md`](examples.md) for runnable code covering all of the above.

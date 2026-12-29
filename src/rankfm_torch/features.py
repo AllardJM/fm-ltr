@@ -119,26 +119,23 @@ def update_feature_rows(
     )
 
 
-def parse_ad_hoc_features(
+def ad_hoc_feature_table(
     source: Any, expected_num_features: int, entity_name: str
-) -> dict[Any, np.ndarray]:
-    """Parse a small ad-hoc feature table (id + numeric feature columns) into a
-    ``{raw_id: float32 feature row}`` dict.
+) -> tuple[pd.Index, np.ndarray]:
+    """Parse a call-time feature table (id + numeric feature columns).
 
-    Unlike :meth:`FeatureTable.from_source`, this does **not** require
-    covering every id known to the model -- it's for a handful of ids that
-    were never part of the training index, supplied at call time so they can
-    still be scored (see ``RankFM.predict``/``RankFM.recommend``'s
-    ``new_user_features`` parameter, and ``docs/method.md``'s "Scoring a
-    brand-new user" section for why this is mathematically well-defined).
+    Unlike :meth:`FeatureTable.from_source`, this does **not** require covering
+    every id known to the model. It backs the ``user_features`` /
+    ``item_features`` arguments of ``RankFM.score`` and ``RankFM.recommend``,
+    where a table may hold a handful of ids: known ones whose stored values
+    should be replaced for that call, and new ones to score from features alone.
 
     :param source: DataFrame or ndarray; first column is the raw id, remaining
         columns are numeric features -- same convention as `FeatureTable.from_source`.
-    :param expected_num_features: the feature-column count the model was
-        actually fit with (`RankFMModule.v_uf.shape[0]` / `.v_if.shape[0]`);
-        a mismatch means these ad-hoc features can't be combined with the
-        model's learned feature-factor weights.
+    :param expected_num_features: the feature-column count the model was fit with.
     :param entity_name: 'user' or 'item', used only in error messages.
+    :return: ``(ids, values)``: a unique `pd.Index` of raw ids and the aligned
+        float32 ``(n, expected_num_features)`` matrix.
     :raises ValueError: if any id is duplicated, if a feature column is
         non-numeric, or if the column count doesn't match `expected_num_features`.
     """
@@ -147,12 +144,20 @@ def parse_ad_hoc_features(
     df = df.set_index(id_col)
 
     if df.index.duplicated().any():
-        raise ValueError(f"duplicate {entity_name} ids in ad-hoc feature table")
+        raise ValueError(f"duplicate {entity_name} ids in [{entity_name}_features]")
 
     values = df.to_numpy(dtype=np.float32)  # raises ValueError on non-numeric columns
     if values.shape[1] != expected_num_features:
         raise ValueError(
-            f"ad-hoc {entity_name} features have {values.shape[1]} columns, but the "
-            f"model was fit with {expected_num_features} {entity_name}-feature columns"
+            f"[{entity_name}_features] has {values.shape[1]} feature column(s), but the "
+            f"model was fit with {expected_num_features} {entity_name}-feature column(s)"
         )
-    return {raw_id: values[i] for i, raw_id in enumerate(df.index.tolist())}
+    return pd.Index(df.index), np.ascontiguousarray(values)
+
+
+def parse_ad_hoc_features(
+    source: Any, expected_num_features: int, entity_name: str
+) -> dict[Any, np.ndarray]:
+    """`ad_hoc_feature_table` as a ``{raw_id: float32 feature row}`` dict."""
+    ids, values = ad_hoc_feature_table(source, expected_num_features, entity_name)
+    return {raw_id: values[i] for i, raw_id in enumerate(ids.tolist())}

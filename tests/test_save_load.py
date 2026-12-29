@@ -1,5 +1,5 @@
 """Slim-checkpoint save()/load() round-trip, flexible fit_partial feature updates,
-and recommend()'s exclude_items filtering (Phases A-C)."""
+and recommend()'s per-user exclusion lists (Phases A-C)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from helpers import pair_scores
 
 from rankfm_torch.rankfm import _CHECKPOINT_VERSION, RankFM
 
@@ -31,14 +32,14 @@ def test_save_load_round_trip(tmp_path: Path) -> None:
     model = RankFM(factors=4, loss="warp", seed=0)
     model.fit(inter, user_features=uf, item_features=itf, epochs=3)
     pairs = pd.DataFrame({"user_id": [1, 2, 3], "item_id": [10, 11, 12]})
-    preds = model.predict(pairs)
+    preds = pair_scores(model, pairs)
     recs = model.recommend([1, 2, 3], n_items=3)
 
     path = tmp_path / "m.pt"
     model.save(path)
     reloaded = RankFM.load(path)
 
-    assert np.allclose(preds, reloaded.predict(pairs), equal_nan=True)
+    assert np.allclose(preds, pair_scores(reloaded, pairs), equal_nan=True)
     assert recs.equals(reloaded.recommend([1, 2, 3], n_items=3))
     assert reloaded.is_fit
 
@@ -112,7 +113,9 @@ def test_fit_partial_cannot_introduce_features_absent_at_first_fit() -> None:
 def test_exclude_items_removes_items() -> None:
     inter, _, _ = _toy()
     model = RankFM(factors=4, seed=0).fit(inter, epochs=2)
-    recs = model.recommend([1, 2], n_items=4, exclude_items=[[10, 11], []])
+    recs = model.recommend(
+        pd.DataFrame({"user_id": [1, 2], "items": [[10, 11], []]}), n_items=4
+    )
     row1 = _row_values(recs.loc[1])
     assert 10 not in row1 and 11 not in row1
 
@@ -122,12 +125,7 @@ def test_exclude_items_none_and_nan_mean_no_exclusion() -> None:
     model = RankFM(factors=4, seed=0).fit(inter, epochs=2)
     # None and NaN entries must not raise and must leave those users unfiltered
     plain = model.recommend([1, 2], n_items=3)
-    with_nulls = model.recommend([1, 2], n_items=3, exclude_items=[None, np.nan])
+    with_nulls = model.recommend(
+        pd.DataFrame({"user_id": [1, 2], "items": [None, np.nan]}), n_items=3
+    )
     assert plain.equals(with_nulls)
-
-
-def test_exclude_items_length_mismatch_raises() -> None:
-    inter, _, _ = _toy()
-    model = RankFM(factors=4, seed=0).fit(inter, epochs=1)
-    with pytest.raises(ValueError, match="aligned"):
-        model.recommend([1, 2, 3], exclude_items=[[10]])

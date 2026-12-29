@@ -1,18 +1,20 @@
-"""predict()/recommend() shape/dtype/cold-start behavior, mirroring the original's
+"""score()/recommend() shape/dtype/cold-start behavior, mirroring the original's
 `test__predict__*` and `test__recommend__*` tests."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from helpers import pair_scores
 
+from rankfm_torch import items_by_user
 from rankfm_torch.rankfm import RankFM
 
 
 def test_predict_good_train_shape_no_missing(sample_data: dict[str, object]) -> None:
     model = RankFM(factors=2)
     model.fit(sample_data["intx_train_pd_int"])
-    scores = model.predict(sample_data["intx_train_pd_int"])
+    scores = pair_scores(model, sample_data["intx_train_pd_int"])
 
     assert scores.shape == (9,)
     assert scores.dtype == np.float32
@@ -22,7 +24,7 @@ def test_predict_good_train_shape_no_missing(sample_data: dict[str, object]) -> 
 def test_predict_disjoint_cold_start_nan(sample_data: dict[str, object]) -> None:
     model = RankFM(factors=2)
     model.fit(sample_data["intx_train_pd_int"])
-    scores = model.predict(sample_data["intx_valid_disjoint"], cold_start="nan")
+    scores = pair_scores(model, sample_data["intx_valid_disjoint"], cold_start="nan")
 
     assert scores.shape == (9,)
     assert np.sum(np.isnan(scores)) == 4
@@ -31,10 +33,10 @@ def test_predict_disjoint_cold_start_nan(sample_data: dict[str, object]) -> None
 def test_predict_disjoint_cold_start_drop(sample_data: dict[str, object]) -> None:
     model = RankFM(factors=2)
     model.fit(sample_data["intx_train_pd_int"])
-    scores = model.predict(sample_data["intx_valid_disjoint"], cold_start="drop")
+    scored = model.score(items_by_user(sample_data["intx_valid_disjoint"]), cold_start="drop")
 
-    assert scores.shape == (5,)
-    assert np.sum(np.isnan(scores)) == 0
+    assert len(scored) == 5
+    assert scored["score"].notna().all() and scored["rank"].notna().all()
 
 
 def test_recommend_train_users(sample_data: dict[str, object]) -> None:
@@ -48,10 +50,10 @@ def test_recommend_train_users(sample_data: dict[str, object]) -> None:
     assert recs.isin(sample_data["intx_train_pd_int"]["item_id"].values).all().all()
 
 
-def test_recommend_train_users_filter_previous(sample_data: dict[str, object]) -> None:
+def test_recommend_train_users_without_their_training_items(sample_data: dict[str, object]) -> None:
     model = RankFM(factors=2)
     model.fit(sample_data["intx_train_pd_int"])
-    recs = model.recommend(sample_data["train_users"], n_items=3, filter_previous=True)
+    recs = model.recommend(items_by_user(sample_data["intx_train_pd_int"]), n_items=3)
 
     assert recs.shape == (3, 3)
     recs_long = recs.stack().reset_index().drop("level_1", axis=1)

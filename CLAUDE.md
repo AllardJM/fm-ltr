@@ -69,9 +69,24 @@ oversight.
    → `losses.py::resolve_warp_candidates` (batched reproduction of the
    original's sequential WARP margin-search loop — BPR is literally the
    `num_candidates=1` case of this same function, not a separate code path)
-   → `losses.py::pairwise_batch_loss` → `training.py::Trainer.run`, using
-   plain `torch.optim.SGD(momentum=0)` since the original is manual
-   no-momentum gradient descent. `pairwise_batch_loss` divides by
+   → `losses.py::pairwise_batch_loss` → `training.py::Trainer.run`. The
+   optimizer comes from `training.py::build_optimizer` (shared with the
+   streaming trainer) per `config.optimizer`: `"adagrad"` (default),
+   `"sgd"` (plain `torch.optim.SGD(momentum=0)`, the original's manual
+   no-momentum gradient descent) or `"adam"`. `config.learning_rate=None`
+   resolves per optimizer via `config.effective_learning_rate`
+   (`DEFAULT_LEARNING_RATES` in `config.py`) — read that property, never
+   `learning_rate` directly. Adagrad is the default because mean reduction
+   scales a one-row-per-batch embedding's SGD update by `learning_rate /
+   batch_size`; see `docs/method.md`'s "Optimizer" section. Regularization
+   always enters through the loss, never an optimizer's `weight_decay`.
+   `RankFM` owns the optimizer (`self.optimizer`): built in
+   `_init_first_fit`, passed into `Trainer`/`StreamingTrainer` on every
+   `fit_partial` so Adagrad/Adam state carries across calls, reset by
+   `fit()`, and saved/restored as `optimizer_state` in the checkpoint
+   (read with `.get`, so files without it still load). `load()` stamps
+   `optimizer="sgd"` onto configs pickled before the option existed.
+   `pairwise_batch_loss` divides by
    `batch_size` (mean, not sum, reduction) — **load-bearing, not
    stylistic**: sum reduction scales the effective step size with
    `batch_size` while `learning_rate` stays at the original's per-sample
@@ -79,9 +94,14 @@ oversight.
    sizes once feature-factor terms are involved. Don't remove the `/
    batch_size` without re-reading `docs/method.md`'s "How this implementation
    trains" section.
-5. `rankfm.py::RankFM` is the public estimator, mirroring the original's
-   `fit`/`fit_partial`/`predict`/`recommend`/`similar_items`/`similar_users`
-   signatures, plus new `save`/`load` (see below).
+5. `rankfm.py::RankFM` is the public estimator: the original's
+   `fit`/`fit_partial`/`similar_items`/`similar_users` signatures, inference
+   through `score` (rank a given list per user) and `recommend` (top k), plus
+   new `save`/`load` (see below). There is deliberately no `predict`,
+   `filter_previous` or `exclude_items`: see "Inference" below.
+   `baselines.py::MostPopular` (and the `most_popular_items` shortcut) is a
+   non-personalized reference with the same `recommend()` layout, usable
+   with every metric in `evaluation.py`; it is independent of the model code.
 6. `streaming_training.py::StreamingBatchLoader`/`StreamingTrainer` is the
    out-of-core alternative to `training.py::Trainer`, used automatically when
    `fit`/`fit_partial` is passed a `ChunkedFileSource` (routed in
@@ -117,21 +137,37 @@ first fit" status are still fixed forever at the first `fit()`
 
 **`save`/`load` produce a deliberately slim checkpoint** (`_CHECKPOINT_VERSION`
 in `rankfm.py`): weights via `model.state_dict()`, the two `IdIndex` objects,
-and the feature schema — **not** the per-interaction rows or the
+the feature schema, and the optimizer's `state_dict()` — **not** the per-interaction rows or the
 `ObservedItems` exclusion set (potentially tens of millions of entries, and
 unnecessary for inference). `load()` rebuilds an index-only `Dataset` via
-`Dataset.index_only`. Consequence: `recommend(filter_previous=True)` has
-nothing to filter against after a reload (or after a streaming fit, which also
-never builds the global observed set) — `recommend(..., exclude_items=...)` is
-the general, checkpoint-portable replacement (an explicit per-user exclude
-list aligned to the `users` argument).
+`Dataset.index_only`.
 
-**`recommend`/`predict` support chunked, optionally disk-streamed output**
-(`user_batch_size`/`pair_batch_size` + `output_path` params): when either is
-set, `RankFM._recommend_streaming`/`_predict_streaming` process the input in
-bounded-memory chunks and either concatenate the result or write sharded
+**Inference never reads training history.** A fitted model is the same
+PyTorch module however it was trained, so `score` and `recommend` take
+everything from the caller, in one format (`inputs.py`): a table whose first
+column is the user id and whose second column is a list of item ids —
+the items to rank (`score`) or to leave out of the top k (`recommend`, where
+the list is optional). `items_by_user` builds that table from interaction
+rows. `ObservedItems` exists only for negative sampling during training. Do
+not reintroduce a model-held history filter (the old `filter_previous`): it
+worked after an in-memory fit and silently did nothing after a streaming fit
+or `load()`. The evaluation metrics follow the same rule: each makes one
+`recommend` call and takes an optional `exclude` table.
+
+**Inference scoring goes through one regrouped form of the equation**
+(`RankFMModule.user_terms` / `item_terms` / `pair_scores` / `matrix_scores`
+in `model.py`; training still uses `score_batch`). `RankFM._inference` builds
+the per-call item terms once, `_user_terms` the per-batch user terms.
+`score`/`recommend` accept `user_features` / `item_features`: a row for a
+known id overrides the stored buffer for that call only, a row for an unknown
+id scores it from features alone (zero `v_u`; zero `w_i` and `v_i`), and new
+items are appended to a per-call `IdIndex` so `recommend` can return them.
+
+**`recommend`/`score` support batched, optionally disk-written output**
+(`user_batch_size` + `output_path` params): the input is processed in
+bounded-memory batches and either concatenated or written as sharded
 Parquet/CSV via `splitting.py::_write_shard`, returning the output `Path`
-instead of a DataFrame/ndarray.
+instead of a DataFrame.
 
 `RankFMConfig` (`config.py`) is a frozen dataclass; `RankFM(**kwargs)` builds
 one implicitly, or pass a `RankFMConfig` instance directly.
@@ -145,18 +181,19 @@ from the original's `evaluation.py`.
 `split_by_time_streaming`/`split_leave_last_n_streaming` for disk-to-disk,
 shard-by-shard splitting without full materialization in memory.
 
-**Cold-start scoring for brand-new users** (`predict`/`recommend`'s
-`new_user_features` param) is also new — the original has no equivalent at
-all. A user id absent from `IdIndex` has no learned `v_u`; treating it as
+**Cold-start scoring for brand-new users and items** (`score`/`recommend`'s
+`user_features` / `item_features` params) is also new — the original has no
+equivalent at all. A user id absent from `IdIndex` has no learned `v_u`; treating it as
 `v_u = 0` and substituting into the score equation makes the two terms that
 depend on `v_u` vanish, leaving a well-defined score from the item bias,
 item-feature linear term, and user-feature×item-factor interaction alone
-(`RankFMModule.score_cold_users`/`all_item_scores_cold` in `model.py`,
-`parse_ad_hoc_features` in `features.py` for the ad-hoc feature-table
-parsing). See `docs/method.md`'s "Scoring a brand-new user" section for the
+(`RankFMModule.user_terms` with `known=False` in `model.py`,
+`ad_hoc_feature_table` in `features.py` for the call-time feature-table
+parsing). A brand-new item is the mirror image, with `w_i = 0` and `v_i = 0`
+(`RankFMModule.item_terms`). See `docs/method.md`'s "Scoring a brand-new user" section for the
 derivation and `tests/test_cold_start_users.py` for the exact-substitution
-check. Only users have this; there's no symmetric path for brand-new items
-yet, though the equation supports it (see the doc).
+check; `tests/test_inference_features.py` checks the item side and the
+call-time overrides.
 
 ## Testing philosophy
 
@@ -192,17 +229,24 @@ importable/buildable.
 - `docs/examples.md` — runnable examples for every workflow (features,
   splitting, streaming/sharded data, out-of-core streaming training,
   evaluation, `fit_partial` incl. partial feature updates, cold-start scoring,
-  GPU, `save`/`load`, `exclude_items`, chunked/disk-streamed
-  `recommend`/`predict`); every snippet was actually executed while writing
+  GPU, `save`/`load`, the user + item-list input table, batched/disk-written
+  `recommend`/`score`); every snippet was actually executed while writing
   the page, not hand-typed. Documents real gotchas: `cold_start="drop"`
   combined with `n_items` larger than what's available (e.g. after
-  `filter_previous`) silently drops whole user rows, the split functions
-  return full original rows (select `[user_id, item_id]` before calling
-  `fit()`), and `filter_previous` is inert after `load()` or a streaming fit
-  (use `exclude_items`).
+  leaving out a user's history) silently drops whole user rows, and the split
+  functions return full original rows (select `[user_id, item_id]` before
+  calling `fit()`). §11 covers features at inference, §12 the input table. §17 covers the most-popular baseline. §16 covers choosing an `optimizer` and how batch
+  size and learning rate interact. §15 covers choosing a `sample_weight` (raw count,
+  dampened count, purchase rate, recency decay, per-user and popularity
+  adjustments) with pros, cons and when to use each; weights are the data
+  preparer's choice and are applied unvalidated (zero and negative weights
+  are accepted silently).
 - `README.md` — install/quickstart and links to the above.
-- `notebooks/` — currently empty, reserved for future worked-example
-  notebooks.
+- `notebooks/instacart.ipynb` — worked example on the Instacart data (read
+  from the git-ignored `.data/`): collapses purchases to one row per
+  (user, product) with a log-dampened, mean-1 weight, fits in-memory and
+  streaming models, evaluates with and without filtering previous purchases,
+  then saves and reloads both.
 
 ## Commit conventions
 

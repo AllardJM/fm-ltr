@@ -103,7 +103,7 @@ class RankFMModule(nn.Module):
     def all_item_scores(self, user_idx: Tensor) -> Tensor:
         """Dense ``(B, num_items)`` score matrix for a batch of users against every item.
 
-        Used by ``recommend()``/bulk ``predict()``; replaces the original's
+        Replaces the original's
         O(users * items) Python double loop (``_rankfm.pyx:432-458``) with
         matrix multiplies -- same equation, vectorized over all items at once.
         """
@@ -120,55 +120,70 @@ class RankFMModule(nn.Module):
 
         return term1 + term2 + term3 + term4 + term5
 
-    def score_cold_users(self, item_idx: Tensor, x_uf_new: Tensor) -> Tensor:
-        """Score (item, cold-start user) pairs for users with no learned ``v_u``.
+    def item_terms(
+        self, x_if: Tensor | None = None, num_new: int = 0
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """The item side of the score, split into the three parts inference needs.
 
-        For a brand-new user never seen during training there is no learned
-        latent vector -- treating that as ``v_u = 0`` and substituting into
-        `score_batch` makes the two terms that depend on ``v_u`` vanish
-        (``dot(v_u, v_i) = 0`` and ``dot(v_if[q], v_u) = 0``), leaving exactly
-        the terms that depend only on the item, plus the one term that needs
-        nothing but the caller-supplied feature vector::
+        Rewriting the scoring equation with the user and item sides separated::
 
-            score(u_new, i) = w_i[i] + dot(x_if[i], w_if)
-                            + sum_p( x_uf_new[p] * dot(v_uf[p], v_i[i]) )
+            score(u,i) = bias[i] + dot(v_u[u] + x_uf[u] @ v_uf, latent[i])
+                                 + dot(v_u[u], factor[i])
 
-        This is mathematically well-defined and requires no new weights --
-        see ``docs/method.md``'s "Scoring a brand-new user" section. If
-        `x_uf_new` is itself all zeros (no real features available either),
-        this degrades further to a pure item-popularity score
-        (``w_i[i] + dot(x_if[i], w_if)``), which is the least-informative but
-        still well-defined fallback.
+            bias[i]   = w_i[i] + dot(x_if[i], w_if)
+            latent[i] = v_i[i]
+            factor[i] = x_if[i] @ v_if
 
-        :param item_idx: ``(B,)`` known item indices.
-        :param x_uf_new: ``(B, P)`` ad-hoc user-feature rows for the
-            cold-start users, aligned to `item_idx`; `P` must match
-            `self.v_uf.shape[0]` (the user-feature column count the model was
-            actually fit with).
+        An item the model never trained on has no learned ``w_i`` or ``v_i``;
+        treating both as zero leaves ``dot(x_if, w_if) + dot(v_u, x_if @ v_if)``,
+        a score from its features alone. That is the item-side mirror of
+        scoring a brand-new user (see `user_terms`).
+
+        :param x_if: ``(num_items + num_new, Q)`` feature rows to use in place
+            of the stored buffer: the first ``num_items`` rows for the known
+            items (possibly with some rows overridden), then one row per new
+            item. ``None`` uses the stored values.
+        :param num_new: how many trailing rows of `x_if` are new items.
+        :return: ``(bias, latent, factor)`` over ``num_items + num_new`` items.
         """
-        v_i = self.v_i[item_idx]  # (B, F)
-        x_if = self.x_if[item_idx]  # (B, Q)
+        x = self.x_if if x_if is None else x_if
+        bias = x @ self.w_if
+        latent = self.v_i
+        if num_new:
+            bias = bias + torch.cat([self.w_i, self.w_i.new_zeros(num_new)])
+            latent = torch.cat([latent, latent.new_zeros(num_new, self.factors)])
+        else:
+            bias = bias + self.w_i
+        return bias, latent, x @ self.v_if
 
-        term1 = self.w_i[item_idx]
-        user_feat_factor = x_uf_new @ self.v_uf  # (B, F)
-        term3 = (user_feat_factor * v_i).sum(-1)
-        term4 = x_if @ self.w_if
+    def user_terms(self, user_idx: Tensor, known: Tensor, x_uf: Tensor) -> tuple[Tensor, Tensor]:
+        """The user side of the score: ``(v_u + x_uf @ v_uf, v_u)`` per user.
 
-        return term1 + term3 + term4
+        For a user the model never trained on there is no learned ``v_u``;
+        it is taken as zero, which makes the two terms that depend on it
+        vanish and leaves ``w_i + dot(x_if, w_if) + dot(x_uf @ v_uf, v_i)``.
+        See ``docs/method.md``'s "Scoring a brand-new user" section.
 
-    def all_item_scores_cold(self, x_uf_new: Tensor) -> Tensor:
-        """Dense ``(B, num_items)`` score matrix for cold-start users (no learned ``v_u``).
-
-        Same term subset as `score_cold_users` (no ``dot(v_u,v_i)``, no
-        ``item-feature x v_u``), vectorized over every item at once -- the
-        cold-start analog of `all_item_scores`, used by ``recommend()``.
+        :param user_idx: ``(B,)`` user indices; any valid index for unknown users.
+        :param known: ``(B,)`` bool, False where the user has no learned ``v_u``.
+        :param x_uf: ``(B, P)`` feature rows to use for these users.
         """
-        term1 = self.w_i.unsqueeze(0)  # (1, I)
-        user_feat_factor = x_uf_new @ self.v_uf  # (B, F)
-        term3 = user_feat_factor @ self.v_i.t()  # (B, I)
-        term4 = (self.x_if @ self.w_if).unsqueeze(0)  # (1, I)
+        latent = self.v_u[user_idx] * known.unsqueeze(-1).to(self.v_u.dtype)
+        return latent + x_uf @ self.v_uf, latent
 
-        return term1 + term3 + term4
+    @staticmethod
+    def pair_scores(
+        user_full: Tensor, user_latent: Tensor, bias: Tensor, latent: Tensor, factor: Tensor
+    ) -> Tensor:
+        """Scores for aligned (user row, item row) pairs built from `user_terms`/`item_terms`."""
+        return bias + (user_full * latent).sum(-1) + (user_latent * factor).sum(-1)
+
+    @staticmethod
+    def matrix_scores(
+        user_full: Tensor, user_latent: Tensor, bias: Tensor, latent: Tensor, factor: Tensor
+    ) -> Tensor:
+        """Dense ``(users, items)`` score matrix from `user_terms`/`item_terms`."""
+        return bias.unsqueeze(0) + user_full @ latent.t() + user_latent @ factor.t()
 
     def latent_item_representation(self) -> Tensor:
         """Item embeddings augmented by item-feature factors, for ``similar_items``."""

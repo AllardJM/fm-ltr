@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from helpers import pair_scores
 
 from rankfm_torch.data.streaming import ChunkedFileSource
 from rankfm_torch.rankfm import RankFM
@@ -57,7 +58,7 @@ def test_streaming_fit_trains_over_shards(tmp_path: Path, big_df: pd.DataFrame) 
     assert len(model.user_id) == big_df["user_id"].nunique()
     assert len(model.item_id) == big_df["item_id"].nunique()
 
-    preds = model.predict(pd.DataFrame({"user_id": [0, 1, 2], "item_id": [0, 1, 2]}))
+    preds = pair_scores(model, pd.DataFrame({"user_id": [0, 1, 2], "item_id": [0, 1, 2]}))
     assert np.all(np.isfinite(preds))
     for _name, param in model.model.named_parameters():
         assert bool(np.isfinite(param.detach().cpu().numpy()).all())
@@ -88,11 +89,11 @@ def test_streaming_model_saves_and_reloads(tmp_path: Path, big_df: pd.DataFrame)
     path = tmp_path / "m.pt"
     model.save(path)
     reloaded = RankFM.load(path)
-    assert np.allclose(model.predict(pairs), reloaded.predict(pairs), equal_nan=True)
+    assert np.allclose(pair_scores(model, pairs), pair_scores(reloaded, pairs), equal_nan=True)
 
 
 def test_dataframe_input_keeps_in_memory_observed_set(big_df: pd.DataFrame) -> None:
-    # a DataFrame fit builds the exact global observed set (so filter_previous works);
+    # a DataFrame fit builds the exact global observed set (for negative sampling);
     # the streaming path deliberately does not (index-only Dataset, per-batch exclusion)
     in_memory = RankFM(factors=6, seed=0).fit(big_df, epochs=1)
     assert len(in_memory.dataset.observed.keys) > 0

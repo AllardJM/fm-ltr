@@ -24,7 +24,12 @@ from rankfm_torch.config import RankFMConfig
 from rankfm_torch.data.protocol import InteractionBatch, InteractionsSource
 from rankfm_torch.indexing import IdIndex
 from rankfm_torch.model import RankFMModule
-from rankfm_torch.training import assert_params_finite, learning_rate_for_epoch, train_step
+from rankfm_torch.training import (
+    assert_params_finite,
+    build_optimizer,
+    learning_rate_for_epoch,
+    train_step,
+)
 
 Batch = tuple[Tensor, Tensor, Tensor]
 
@@ -115,7 +120,7 @@ class StreamingBatchLoader:
 
 
 class StreamingTrainer:
-    """Runs batched BPR/WARP SGD over a `StreamingBatchLoader` (out-of-core).
+    """Runs batched BPR/WARP training over a `StreamingBatchLoader` (out-of-core).
 
     Uses the same optimizer, loss, and per-batch step (`train_step`) as the
     in-memory `Trainer`, so training math is identical -- only the data feeding
@@ -129,6 +134,7 @@ class StreamingTrainer:
         user_index: IdIndex,
         item_index: IdIndex,
         config: RankFMConfig,
+        optimizer: torch.optim.Optimizer | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -140,7 +146,8 @@ class StreamingTrainer:
         if config.seed is not None:
             self.generator.manual_seed(config.seed)
 
-        self.optimizer = torch.optim.SGD(model.parameters(), lr=config.learning_rate, momentum=0.0)
+        # reuse the caller's optimizer (and its accumulated state) when given one
+        self.optimizer = optimizer if optimizer is not None else build_optimizer(model, config)
 
     def _per_batch_observed(self, user_idx: Tensor, item_idx: Tensor) -> Tensor:
         """Sorted `user*num_items + item` keys for this batch's positives only.
