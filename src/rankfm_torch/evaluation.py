@@ -3,6 +3,11 @@
 Ported from the original ``rankfm.evaluation`` module with equivalent
 semantics, operating against any object exposing ``.is_fit``, ``.recommend()``
 and (for `diversity` only) ``.item_id`` -- matching :class:`rankfm_torch.rankfm.RankFM`.
+
+Every metric reaches the model through one `recommend` call. To measure with a
+user's earlier items left out, pass `exclude`: a table of ``[user_id, list of
+item ids]`` as built by :func:`rankfm_torch.items_by_user`. `user_features` /
+`item_features` are handed through to `recommend` when given.
 """
 
 from __future__ import annotations
@@ -18,9 +23,7 @@ class RecommenderLike(Protocol):
 
     is_fit: bool
 
-    def recommend(
-        self, users: Any, n_items: int, filter_previous: bool, cold_start: str
-    ) -> pd.DataFrame: ...
+    def recommend(self, users: Any, n_items: int, cold_start: str) -> pd.DataFrame: ...
 
 
 def _get_data(obj: Any) -> np.ndarray:
@@ -36,23 +39,56 @@ def _test_user_items(test_interactions: Any) -> dict[Any, set[Any]]:
     return df.groupby("user_id")["item_id"].apply(set).to_dict()
 
 
-def _test_recs(
-    model: RecommenderLike, test_user_items: dict[Any, set[Any]], k: int, filter_previous: bool
+def _recommend(
+    model: Any,
+    users: Any,
+    k: int,
+    exclude: Any | None,
+    user_features: Any | None,
+    item_features: Any | None,
 ) -> pd.DataFrame:
-    test_users = list(test_user_items.keys())
-    return model.recommend(
-        users=test_users, n_items=k, filter_previous=filter_previous, cold_start="drop"
-    )
+    """The single route every metric takes to the model: one `recommend` call.
+
+    `exclude` is a table of ``[user_id, list of item ids]`` (see
+    `rankfm_torch.items_by_user`); each test user's list is left out of that
+    user's top k. Users absent from it have nothing left out.
+    """
+    table: Any = list(users)
+    if exclude is not None:
+        frame = pd.DataFrame(exclude)
+        lists = pd.Series(frame.iloc[:, 1].to_numpy(), index=frame.iloc[:, 0].to_numpy())
+        table = pd.DataFrame({"user_id": table, "items": lists.reindex(table).to_numpy()})
+    features = {
+        name: value
+        for name, value in (("user_features", user_features), ("item_features", item_features))
+        if value is not None
+    }
+    recs: pd.DataFrame = model.recommend(users=table, n_items=k, cold_start="drop", **features)
+    return recs
+
+
+def _test_recs(
+    model: RecommenderLike,
+    test_user_items: dict[Any, set[Any]],
+    k: int,
+    exclude: Any | None,
+    user_features: Any | None,
+    item_features: Any | None,
+) -> pd.DataFrame:
+    return _recommend(model, test_user_items.keys(), k, exclude, user_features, item_features)
 
 
 def hit_rate(
-    model: RecommenderLike, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: RecommenderLike, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> float:
     """Proportion of test users with at least one relevant recommended item."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
 
     test_user_items = _test_user_items(test_interactions)
-    test_recs = _test_recs(model, test_user_items, k, filter_previous)
+    test_recs = _test_recs(model, test_user_items, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     return float(
@@ -63,13 +99,16 @@ def hit_rate(
 
 
 def reciprocal_rank(
-    model: RecommenderLike, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: RecommenderLike, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> float:
     """Mean reciprocal rank of the first relevant recommended item."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
 
     test_user_items = _test_user_items(test_interactions)
-    test_recs = _test_recs(model, test_user_items, k, filter_previous)
+    test_recs = _test_recs(model, test_user_items, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     match_indexes = [
@@ -82,13 +121,16 @@ def reciprocal_rank(
 
 
 def discounted_cumulative_gain(
-    model: RecommenderLike, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: RecommenderLike, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> float:
     """Mean discounted cumulative gain of relevant recommended items."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
 
     test_user_items = _test_user_items(test_interactions)
-    test_recs = _test_recs(model, test_user_items, k, filter_previous)
+    test_recs = _test_recs(model, test_user_items, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     match_indexes = [
@@ -103,13 +145,16 @@ def discounted_cumulative_gain(
 
 
 def precision(
-    model: RecommenderLike, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: RecommenderLike, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> float:
     """Mean precision (relevant / recommended) across test users."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
 
     test_user_items = _test_user_items(test_interactions)
-    test_recs = _test_recs(model, test_user_items, k, filter_previous)
+    test_recs = _test_recs(model, test_user_items, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     return float(
@@ -123,13 +168,16 @@ def precision(
 
 
 def recall(
-    model: RecommenderLike, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: RecommenderLike, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> float:
     """Mean recall (relevant recommended / total relevant) across test users."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
 
     test_user_items = _test_user_items(test_interactions)
-    test_recs = _test_recs(model, test_user_items, k, filter_previous)
+    test_recs = _test_recs(model, test_user_items, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     return float(
@@ -143,7 +191,10 @@ def recall(
 
 
 def diversity(
-    model: Any, test_interactions: Any, k: int = 10, filter_previous: bool = False
+    model: Any, test_interactions: Any, k: int = 10,
+    exclude: Any | None = None,
+    user_features: Any | None = None,
+    item_features: Any | None = None,
 ) -> pd.DataFrame:
     """Count/percentage of test users each item was recommended to."""
     assert model.is_fit, "you must fit the model prior to evaluating hold-out metrics"
@@ -152,9 +203,7 @@ def diversity(
         _get_data(test_interactions), columns=["user_id", "item_id"]
     )
     test_users = test_interactions_df["user_id"].unique()
-    test_recs = model.recommend(
-        users=test_users, n_items=k, filter_previous=filter_previous, cold_start="drop"
-    )
+    test_recs = _recommend(model, test_users, k, exclude, user_features, item_features)
     comm_user = test_recs.index.values
 
     test_recs_long = test_recs.stack().reset_index().drop("level_1", axis=1)

@@ -139,10 +139,14 @@ def pairwise_batch_loss(
     per-sample learning rate defaults stay fixed, which reliably diverges at
     realistic batch sizes whenever feature-factor terms are involved (verified
     empirically: batch sizes beyond a couple dozen blow up within a handful of
-    epochs under sum reduction, with the default `learning_rate=0.1`). Mean
-    reduction is standard mini-batch SGD practice and keeps `batch_size` a
-    pure performance knob rather than something that also needs re-tuning
-    `learning_rate` alongside it.
+    epochs under sum reduction, with SGD at `learning_rate=0.1`). Mean
+    reduction is standard mini-batch practice and keeps the step on *shared*
+    parameters (feature weights, popular items) independent of `batch_size`.
+    The flip side: a parameter used by only one row of the batch -- most user
+    and item embeddings -- gets that row's gradient divided by `batch_size`,
+    so under plain SGD it learns more slowly as the batch grows. The default
+    Adagrad optimizer normalizes that scale away (see
+    `rankfm_torch.training.build_optimizer`).
 
     :param negative_candidates: ``(B, S)`` sampled negative item indices per
         positive; ``S == 1`` reproduces BPR (the original's forced

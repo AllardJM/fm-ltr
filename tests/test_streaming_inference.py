@@ -1,4 +1,4 @@
-"""Out-of-core (streaming) inference: recommend/predict user/pair chunking and
+"""Out-of-core (streaming) inference: recommend/score user chunking and
 optional sharded-parquet output (Phase F)."""
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ def test_generator_users_input(fitted: RankFM) -> None:
 def test_exclude_items_honored_per_chunk(fitted: RankFM) -> None:
     users = list(range(50))
     excl = [[0, 1] if u % 2 == 0 else [] for u in users]
-    recs = fitted.recommend(users, n_items=5, user_batch_size=6, exclude_items=excl)
+    table = pd.DataFrame({"user_id": users, "items": excl})
+    recs = fitted.recommend(table, n_items=5, user_batch_size=6)
     for u in users:
         if u % 2 == 0:
             row = _row_values(recs.loc[u])
@@ -61,17 +62,19 @@ def test_recommend_writes_sharded_parquet(tmp_path: Path, fitted: RankFM) -> Non
     assert "user_id" in combined.columns and "rec_0" in combined.columns
 
 
-def test_chunked_predict_equals_unchunked(fitted: RankFM) -> None:
-    pairs = pd.DataFrame({"user_id": [0, 1, 2, 3, 4, 99], "item_id": [0, 1, 2, 3, 4, 0]})
-    unchunked = fitted.predict(pairs)
-    chunked = fitted.predict(pairs, pair_batch_size=2)
-    assert np.allclose(unchunked, chunked, equal_nan=True)
+def test_chunked_score_equals_unchunked(fitted: RankFM) -> None:
+    data = pd.DataFrame(
+        {"user_id": [0, 1, 2, 3, 4, 99], "items": [[0, 5], [1], [2, 3, 4], [3], [4, 0], [0]]}
+    )
+    pd.testing.assert_frame_equal(fitted.score(data), fitted.score(data, user_batch_size=2))
 
 
-def test_predict_writes_sharded_parquet_with_drop(tmp_path: Path, fitted: RankFM) -> None:
-    pairs = pd.DataFrame({"user_id": [0, 1, 2, 3, 4, 99], "item_id": [0, 1, 2, 3, 4, 0]})
-    ret = fitted.predict(
-        pairs, pair_batch_size=2, output_path=tmp_path / "scores", cold_start="drop"
+def test_score_writes_sharded_parquet_with_drop(tmp_path: Path, fitted: RankFM) -> None:
+    data = pd.DataFrame(
+        {"user_id": [0, 1, 2, 3, 4, 99], "items": [[0], [1], [2], [3], [4], [0]]}
+    )
+    ret = fitted.score(
+        data, user_batch_size=2, output_path=tmp_path / "scores", cold_start="drop"
     )
     assert isinstance(ret, Path)
 
@@ -79,4 +82,4 @@ def test_predict_writes_sharded_parquet_with_drop(tmp_path: Path, fitted: RankFM
         [pd.read_parquet(s) for s in sorted((tmp_path / "scores").glob("*.parquet"))]
     )
     assert len(scores) == 5  # the unknown user (99) row is dropped
-    assert set(scores.columns) == {"user_id", "item_id", "score"}
+    assert set(scores.columns) == {"user_id", "item_id", "score", "rank"}

@@ -154,7 +154,7 @@ class Dataset:
         training rows and the observed-items exclusion set are deliberately not
         persisted, so a reloaded model starts with an empty negative-sampling
         history that accumulates only from post-reload `fit_partial` calls. Read
-        paths (`predict`/`recommend`/`similar_*`) only need `user_index`/`item_index`.
+        paths (`score`/`recommend`/`similar_*`) only need `user_index`/`item_index`.
         """
         empty_i32 = np.array([], dtype=np.int32)
         return cls(

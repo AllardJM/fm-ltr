@@ -12,7 +12,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from helpers import pair_scores
 
+from rankfm_torch import items_by_user
 from rankfm_torch.rankfm import RankFM
 
 
@@ -51,7 +53,7 @@ def test_fit_runs_finite_and_predicts(loss: str, with_features: bool) -> None:
     )
     assert model.is_fit
 
-    scores = model.predict(interactions)
+    scores = pair_scores(model, interactions.drop_duplicates())
     assert np.all(np.isfinite(scores))
     # "finite" alone doesn't catch a numerically-exploded-but-not-inf
     # regression (e.g. mean vs. sum loss reduction interacting badly with
@@ -59,7 +61,7 @@ def test_fit_runs_finite_and_predicts(loss: str, with_features: bool) -> None:
     # well-regularized scores should stay small in magnitude.
     assert np.all(np.abs(scores) < 50)
 
-    recs = model.recommend(interactions["user_id"].unique()[:5], n_items=5, filter_previous=True)
+    recs = model.recommend(items_by_user(interactions).head(5), n_items=5)
     assert recs.shape == (5, 5)
 
 
@@ -87,7 +89,7 @@ def test_training_stable_with_default_batch_size_and_dense_features() -> None:
     model = RankFM(factors=16, loss="warp", max_samples=10, seed=0)  # default batch_size
     model.fit(interactions, user_features=user_features, epochs=10)
 
-    scores = model.predict(interactions)
+    scores = pair_scores(model, interactions.drop_duplicates())
     assert np.all(np.isfinite(scores))
     assert np.all(np.abs(scores) < 50)
 
@@ -109,17 +111,16 @@ def test_fit_partial_incremental_training() -> None:
     model.fit_partial(more_interactions, epochs=1)
     assert model.is_fit
 
-    scores = model.predict(interactions)
+    scores = pair_scores(model, interactions.drop_duplicates())
     assert np.all(np.isfinite(scores))
 
 
-def test_filter_previous_excludes_training_items() -> None:
+def test_recommend_leaves_out_the_items_passed_with_each_user() -> None:
     interactions, _, _ = _synthetic_data(num_users=10, num_items=8, num_interactions=60, seed=4)
     model = RankFM(factors=4, loss="bpr", seed=5)
     model.fit(interactions, epochs=3)
 
-    users = interactions["user_id"].unique()
-    recs = model.recommend(users, n_items=3, filter_previous=True)
+    recs = model.recommend(items_by_user(interactions), n_items=3)
 
     recs_long = recs.stack().reset_index().drop("level_1", axis=1)
     recs_long.columns = ["user_id", "item_id"]
@@ -132,5 +133,5 @@ def test_fit_runs_on_cuda() -> None:
     interactions, _, _ = _synthetic_data(num_interactions=300, seed=6)
     model = RankFM(factors=4, loss="warp", max_samples=5, device="cuda", seed=7)
     model.fit(interactions, epochs=2)
-    scores = model.predict(interactions)
+    scores = pair_scores(model, interactions.drop_duplicates())
     assert np.all(np.isfinite(scores))

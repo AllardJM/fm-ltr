@@ -37,7 +37,7 @@ class FakeModel:
         self.item_id = item_id
 
     def recommend(
-        self, users: Any, n_items: int, filter_previous: bool, cold_start: str
+        self, users: Any, n_items: int, cold_start: str, filter_previous: bool = False
     ) -> pd.DataFrame:
         recs = self._recs.loc[self._recs.index.isin(list(users))]
         if cold_start == "drop":
@@ -95,16 +95,3 @@ def test_diversity_matches_original(fake_model: FakeModel, test_interactions: pd
     pd.testing.assert_frame_equal(
         new_df.reset_index(drop=True), orig_df.reset_index(drop=True), check_dtype=False
     )
-
-
-@pytest.mark.parametrize("filter_previous", [True, False])
-def test_hit_rate_matches_with_filter_previous(
-    filter_previous: bool, fake_model: FakeModel, test_interactions: pd.DataFrame
-) -> None:
-    new_value = new_eval.hit_rate(
-        fake_model, test_interactions, k=3, filter_previous=filter_previous
-    )
-    orig_value = orig_eval.hit_rate(
-        fake_model, test_interactions, k=3, filter_previous=filter_previous
-    )
-    assert new_value == pytest.approx(orig_value)

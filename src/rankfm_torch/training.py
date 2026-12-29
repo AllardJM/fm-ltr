@@ -1,4 +1,4 @@
-"""Training loop: batched BPR/WARP SGD over a `Dataset`."""
+"""Training loop: batched BPR/WARP training over a `Dataset`."""
 
 from __future__ import annotations
 
@@ -50,9 +50,40 @@ def train_step(
 
 def learning_rate_for_epoch(config: RankFMConfig, epoch: int) -> float:
     """Per-epoch learning rate under the configured schedule (shared by both trainers)."""
+    base = config.effective_learning_rate
     if config.learning_schedule == "constant":
-        return config.learning_rate
-    return float(config.learning_rate / (epoch + 1) ** config.learning_exponent)
+        return base
+    return float(base / (epoch + 1) ** config.learning_exponent)
+
+
+def build_optimizer(model: RankFMModule, config: RankFMConfig) -> torch.optim.Optimizer:
+    """The torch optimizer named by `config.optimizer` (shared by both trainers).
+
+    All three get the regularization penalty through the loss (see
+    `pairwise_batch_loss`), never through the optimizer's own `weight_decay`,
+    so only parameters a batch actually touched are penalized.
+
+    * ``"adagrad"`` (default): each parameter's step is divided by the root of
+      its own accumulated squared gradients. A parameter the batch didn't touch
+      has a zero gradient and does not move, and a rarely-touched one keeps a
+      large step -- which is what user/item embeddings need, since under a
+      mean-reduced batch loss plain SGD scales their updates by
+      ``learning_rate / batch_size``.
+    * ``"sgd"``: ``torch.optim.SGD(momentum=0.0)``, reproducing the original's
+      manual no-momentum update (``w += eta * (grad - 2*alpha*w)``).
+    * ``"adam"``: adaptive like Adagrad, plus momentum -- so a parameter keeps
+      drifting for a few steps after the last batch that touched it.
+
+    `RankFM` builds this once, at the first fit, and hands the same optimizer
+    to every later `fit_partial`, so Adagrad's and Adam's accumulated state
+    carries across calls; `save`/`load` persist it too.
+    """
+    lr = config.effective_learning_rate
+    if config.optimizer == "adagrad":
+        return torch.optim.Adagrad(model.parameters(), lr=lr)
+    if config.optimizer == "adam":
+        return torch.optim.Adam(model.parameters(), lr=lr)
+    return torch.optim.SGD(model.parameters(), lr=lr, momentum=0.0)
 
 
 def assert_params_finite(model: RankFMModule) -> None:
@@ -66,18 +97,24 @@ def assert_params_finite(model: RankFMModule) -> None:
 
 
 class Trainer:
-    """Runs epochs of batched BPR/WARP SGD training for a `RankFMModule`.
+    """Runs epochs of batched BPR/WARP training for a `RankFMModule`.
 
-    A plain ``torch.optim.SGD(momentum=0.0)`` optimizer is used deliberately:
-    the original performs no-momentum manual gradient-descent updates
-    (``w += eta * (grad - 2*alpha*w)``), so vanilla SGD with a per-epoch
-    learning rate reproduces that update rule directly once the loss includes
-    the regularization penalty and uses mean (not sum) reduction over the
-    batch, so a given `learning_rate` behaves consistently regardless of
-    `batch_size` (see `rankfm_torch.losses.pairwise_batch_loss`).
+    The optimizer comes from `build_optimizer` (``config.optimizer``; Adagrad
+    by default). With ``optimizer="sgd"`` this is the original's update rule:
+    it performs no-momentum manual gradient-descent updates
+    (``w += eta * (grad - 2*alpha*w)``), which vanilla SGD with a per-epoch
+    learning rate reproduces once the loss includes the regularization penalty
+    and uses mean (not sum) reduction over the batch (see
+    `rankfm_torch.losses.pairwise_batch_loss`).
     """
 
-    def __init__(self, model: RankFMModule, dataset: Dataset, config: RankFMConfig) -> None:
+    def __init__(
+        self,
+        model: RankFMModule,
+        dataset: Dataset,
+        config: RankFMConfig,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> None:
         self.model = model
         self.config = config
         self.device = torch.device(config.device)
@@ -93,7 +130,8 @@ class Trainer:
         if config.seed is not None:
             self.generator.manual_seed(config.seed)
 
-        self.optimizer = torch.optim.SGD(model.parameters(), lr=config.learning_rate, momentum=0.0)
+        # reuse the caller's optimizer (and its accumulated state) when given one
+        self.optimizer = optimizer if optimizer is not None else build_optimizer(model, config)
 
     def _learning_rate(self, epoch: int) -> float:
         return learning_rate_for_epoch(self.config, epoch)
